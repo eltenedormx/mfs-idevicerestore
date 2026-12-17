@@ -1,0 +1,60 @@
+name: build-idevicerestore
+on:
+  schedule:
+    - cron: "0 6 * * 1"   # cada lunes
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git make autoconf automake libtool pkgconf
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-curl mingw-w64-ucrt-x86_64-libzip
+            mingw-w64-ucrt-x86_64-readline mingw-w64-ucrt-x86_64-zlib
+      - name: Upstream commit
+        id: up
+        run: echo "sha=$(git ls-remote https://github.com/libimobiledevice/idevicerestore HEAD | cut -c1-10)" >> $GITHUB_OUTPUT
+      - name: Skip if already released
+        id: skip
+        shell: bash
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          if gh release view "upstream-${{ steps.up.outputs.sha }}" -R "${{ github.repository }}" >/dev/null 2>&1; then echo "skip=1" >> $GITHUB_OUTPUT; fi
+      - name: Build libimobiledevice stack from master
+        if: steps.skip.outputs.skip != '1'
+        run: |
+          set -e
+          for r in libplist libimobiledevice-glue libusbmuxd libtatsu libimobiledevice libirecovery idevicerestore; do
+            git clone --depth 1 https://github.com/libimobiledevice/$r
+            (cd $r && ./autogen.sh --prefix=/ucrt64 --without-cython && make -j4 && make install)
+          done
+      - name: Package
+        if: steps.skip.outputs.skip != '1'
+        run: |
+          set -e
+          mkdir -p out
+          cp /ucrt64/bin/idevicerestore.exe out/
+          for f in $(ldd out/idevicerestore.exe | awk '/ucrt64/ {print $3}'); do cp "$f" out/; done
+          ./out/idevicerestore.exe --help | head -1
+          (cd out && zip -9 ../idevicerestore-win64.zip *)
+          sha256sum idevicerestore-win64.zip | cut -d' ' -f1 > idevicerestore-win64.zip.sha256
+          cat idevicerestore-win64.zip.sha256
+      - name: Publish release
+        if: steps.skip.outputs.skip != '1'
+        shell: bash
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release create "upstream-${{ steps.up.outputs.sha }}" idevicerestore-win64.zip idevicerestore-win64.zip.sha256 \
+            -R "${{ github.repository }}" --latest \
+            --title "idevicerestore master ${{ steps.up.outputs.sha }}" \
+            --notes "Compilado desde https://github.com/libimobiledevice/idevicerestore/commit/${{ steps.up.outputs.sha }} (UCRT64). Lo usa MacFirmwareStudio para actualizarse al abrir."
